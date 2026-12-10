@@ -65,10 +65,11 @@ function Read-SetIpRequest([string[]]$Words) {
     if (!$Words.Count) { throw '请提供 IP 或 dhcp / dhcpv6。' }
     if ($Words[0] -in '自动','自动获取','auto') { $Words[0]='dhcp' }
     if ($Words[0] -in '自动6','自动获取6','auto6','dhcp6') { $Words[0]='dhcpv6' }
-    $r = [pscustomobject]@{ Family='ipv4'; Auto=$false; Cidr=''; Gateway=''; Dns=@() }
+    $r = [pscustomobject]@{ Family='ipv4'; Auto=$false; Cidr=''; Gateway=''; Dns=@(); AutoDns=$false }
     if ($Words[0] -in 'dhcp','dhcpv6') {
         if ($Words.Count -ne 1) { throw '自动获取模式不接受其他地址参数。' }
         $r.Auto = $true
+        $r.AutoDns = $true
         if ($Words[0] -eq 'dhcpv6') { $r.Family = 'ipv6' }
         return $r
     }
@@ -86,6 +87,11 @@ function Read-SetIpRequest([string[]]$Words) {
     $r.Cidr = "$address/$prefix"
     for ($i=1; $i -lt $Words.Count; $i++) {
         if ($Words[$i] -in 'none','无') { continue }
+        if ($i -ge 2 -and $Words[$i] -in 'dhcp','auto','自动','自动获取') {
+            if ($r.Dns.Count) { throw '同一协议的 DNS 不能同时指定自动获取和手动地址。' }
+            $r.AutoDns = $true
+            continue
+        }
         $role = if ($i -eq 1) { '网关' } else { 'DNS' }
         $item = ConvertTo-IpLiteral $Words[$i] $role
         if ($item.Contains(':') -ne $v6) { throw "$role 必须与 IP 的协议版本相同。" }
@@ -93,6 +99,7 @@ function Read-SetIpRequest([string[]]$Words) {
             if ($item -eq $address) { throw '网关不能是本机地址。' }
             $r.Gateway = $item
         } else {
+            if ($r.AutoDns) { throw '同一协议的 DNS 不能同时指定自动获取和手动地址。' }
             if ($item -in $r.Dns) { throw '首选 DNS 与备选 DNS 不能相同。' }
             $r.Dns += $item
         }
@@ -164,10 +171,87 @@ function Select-SetIpAdapter($Cards, $Path, [switch]$Reset) {
     return $choice
 }
 
-function Invoke-NetshStep([string]$Label, [string[]]$Tokens) {
+function ConvertFrom-NetshBytes([byte[]]$Bytes) {
+    if (!$Bytes.Length) { return '' }
+    if ($Bytes.Length -ge 2 -and $Bytes[0] -eq 255 -and $Bytes[1] -eq 254) {
+        return [Text.Encoding]::Unicode.GetString($Bytes,2,$Bytes.Length-2).Trim()
+    }
+    # 部分版本/终端组合将 UTF-8 直接写入管道，不能让 PowerShell 按 GBK 先转成字符串。
+    try { return [Text.UTF8Encoding]::new($false,$true).GetString($Bytes).TrimStart([char]0xfeff).Trim() }
+    catch [Text.DecoderFallbackException] {
+        $cp=[Console]::OutputEncoding.CodePage
+        if ($cp -in 65001,1200,1201) { $cp=[Globalization.CultureInfo]::InstalledUICulture.TextInfo.OEMCodePage }
+        return [Text.Encoding]::GetEncoding($cp).GetString($Bytes).Trim()
+    }
+}
+
+function Invoke-NetshProcess([string[]]$Tokens) {
+    $info=[Diagnostics.ProcessStartInfo]::new()
+    $info.FileName="$env:SystemRoot\System32\netsh.exe"
+    # 内部生成的命令只包含固定动词、数字索引和已校验的 IP 字面量。
+    $info.Arguments='interface '+($Tokens -join ' ')
+    $info.UseShellExecute=$false
+    $info.RedirectStandardOutput=$true
+    $info.RedirectStandardError=$true
+    $p=[Diagnostics.Process]::Start($info)
+    $stdout=[IO.MemoryStream]::new()
+    $stderr=[IO.MemoryStream]::new()
+    try {
+        $outTask=$p.StandardOutput.BaseStream.CopyToAsync($stdout)
+        $errTask=$p.StandardError.BaseStream.CopyToAsync($stderr)
+        $p.WaitForExit()
+        $outTask.GetAwaiter().GetResult() | Out-Null
+        $errTask.GetAwaiter().GetResult() | Out-Null
+        $message=@((ConvertFrom-NetshBytes $stdout.ToArray()),(ConvertFrom-NetshBytes $stderr.ToArray())) -ne ''
+        return [pscustomobject]@{Code=$p.ExitCode;Message=($message -join ' ')}
+    } finally { $stdout.Dispose(); $stderr.Dispose(); $p.Dispose() }
+}
+
+function Get-SavedIpSettings($Card,$Family) {
+    $service=if ($Family -eq 'ipv4') { 'Tcpip' } else { 'Tcpip6' }
+    $guid=([guid]$Card.InterfaceGuid).ToString('B')
+    $path="HKLM:\SYSTEM\CurrentControlSet\Services\$service\Parameters\Interfaces\$guid"
+    if (Test-Path -LiteralPath $path) { return Get-ItemProperty -LiteralPath $path -ErrorAction Stop }
+}
+
+function Invoke-NetshStep([string]$Label, [string[]]$Tokens, $DhcpCard) {
     if ($script:preview) { Write-Output ("netsh interface " + ($Tokens -join ' ')); return }
-    $output = & "$env:SystemRoot\System32\netsh.exe" interface @Tokens 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "$Label 失败（$LASTEXITCODE）：$($output -join ' ')" }
+    $result=Invoke-NetshProcess $Tokens
+    if ($result.Code -ne 0) {
+        if ($DhcpCard) {
+            $saved=Get-SavedIpSettings $DhcpCard $Tokens[0]
+            if ($Tokens[2] -eq 'dnsservers') {
+                if ($DhcpCard.Status -eq 'Disconnected' -and $null -ne $saved -and ([string]$saved.NameServer).Trim()) {
+                    # 以地址族限定输入实例，避免同时重置另一协议的 DNS。
+                    try {
+                        $dnsTarget=Get-DnsClientServerAddress -InterfaceIndex $DhcpCard.ifIndex -AddressFamily $Tokens[0] -ErrorAction Stop
+                        if (@($dnsTarget).Count -ne 1 -or !$dnsTarget) { throw '找不到该协议的 DNS 配置。' }
+                        Set-DnsClientServerAddress -InputObject $dnsTarget -ResetServerAddresses -ErrorAction Stop
+                        $saved=Get-SavedIpSettings $DhcpCard $Tokens[0]
+                    } catch { throw "$Label 失败（$($result.Code)）：$($result.Message)；DNS 配置：$($_.Exception.Message)" }
+                }
+                if ($null -ne $saved -and !([string]$saved.NameServer).Trim()) {
+                    Write-Output '该协议的 DNS 已配置为自动获取'
+                    return
+                }
+                throw "$Label 失败（$($result.Code)）：$($result.Message)"
+            }
+            if ($saved.EnableDHCP -eq 1) {
+                Write-Output 'IPv4 已配置为 DHCP，继续设置 DNS'
+                return
+            }
+            if ($DhcpCard.Status -eq 'Disconnected') {
+                # 断线时活动栈可能不存在。用支持的接口写持久配置，再按 GUID 核实。
+                try {
+                    Set-NetIPInterface -InterfaceIndex $DhcpCard.ifIndex -AddressFamily IPv4 -PolicyStore ActiveStore -Dhcp Enabled -ErrorAction Stop
+                    if ((Get-SavedIpSettings $DhcpCard 'ipv4').EnableDHCP -ne 1) { throw '未读到已保存的 DHCP 标志。' }
+                    Write-Output 'IPv4 DHCP 配置已保存，接线后获取租约'
+                    return
+                } catch { throw "$Label 失败（$($result.Code)）：$($result.Message)；持久配置：$($_.Exception.Message)" }
+            }
+        }
+        throw "$Label 失败（$($result.Code)）：$($result.Message)"
+    }
     Write-Output $Label
 }
 
@@ -180,19 +264,55 @@ function Get-ManualIPv6([int]$Index) {
             $_.InterfaceIndex -eq $Index -and $_.AddressFamily -eq 'IPv6' -and $_.PrefixOrigin -eq 'Manual'
         } | Select-Object -ExpandProperty IPAddress)
         $routes += @(Get-NetRoute -PolicyStore $store -ErrorAction Stop | Where-Object {
-            $_.InterfaceIndex -eq $Index -and $_.DestinationPrefix -eq '::/0' -and $_.Protocol -eq 'NetMgmt'
+            $_.InterfaceIndex -eq $Index -and $_.DestinationPrefix -eq '::/0' -and
+            ($_.Protocol -eq 'NetMgmt' -or ($store -eq 'PersistentStore' -and $null -eq $_.Protocol))
         } | Select-Object -ExpandProperty NextHop)
     }
     return @{ Addresses=@($addresses | Sort-Object -Unique); Routes=@($routes | Sort-Object -Unique) }
 }
 
-function Set-AdapterConfig($Request, [int]$Index) {
+function Get-ManualIPv4([int]$Index,[string]$Store) {
+    # 拔线时持久地址可标为 Invalid，活动地址可标为 Tentative。两者都要按来源判断。
+    return @{
+        Addresses=@(Get-NetIPAddress -PolicyStore $Store -ErrorAction Stop | Where-Object {
+            $_.InterfaceIndex -eq $Index -and $_.AddressFamily -eq 'IPv4' -and $_.PrefixOrigin -eq 'Manual'
+        })
+        Routes=@(Get-NetRoute -PolicyStore $Store -ErrorAction Stop | Where-Object {
+            $_.InterfaceIndex -eq $Index -and $_.DestinationPrefix -eq '0.0.0.0/0' -and
+            ($_.Protocol -eq 'NetMgmt' -or ($Store -eq 'PersistentStore' -and $null -eq $_.Protocol))
+        })
+    }
+}
+
+function Clear-ManualIPv4([int]$Index) {
+    # 持久存储的修改可能同步到活动存储，处理每个存储之前重新枚举。
+    foreach ($store in 'PersistentStore','ActiveStore') {
+        $manual=Get-ManualIPv4 $Index $store
+        foreach ($route in $manual.Routes) {
+            $hop=$route.NextHop
+            $filter=@{}
+            if ($null -ne $route.Protocol) { $filter.Protocol='NetMgmt' }
+            if ($script:preview) { "Remove-NetRoute -InterfaceIndex $Index -DestinationPrefix 0.0.0.0/0 -NextHop $hop -PolicyStore $store"; continue }
+            Remove-NetRoute -InterfaceIndex $Index -DestinationPrefix '0.0.0.0/0' -NextHop $hop -PolicyStore $store @filter -Confirm:$false -ErrorAction Stop
+            "已清除手动 IPv4 默认网关 $hop ($store)"
+        }
+        foreach ($address in $manual.Addresses) {
+            $ip=$address.IPAddress
+            if ($script:preview) { "Remove-NetIPAddress -InterfaceIndex $Index -IPAddress $ip -PrefixOrigin Manual -PolicyStore $store"; continue }
+            Remove-NetIPAddress -InterfaceIndex $Index -IPAddress $ip -PrefixOrigin Manual -PolicyStore $store -Confirm:$false -ErrorAction Stop
+            "已清除手动 IPv4 地址 $ip ($store)"
+        }
+    }
+}
+
+function Set-AdapterConfig($Request, [int]$Index, $Card) {
     $family = $Request.Family
     $name = "name=$Index"
     $iface = "interface=$Index"
     if ($family -eq 'ipv4') {
         if ($Request.Auto) {
-            Invoke-NetshStep 'IPv4 地址和网关自动获取' @('ipv4','set','address',$name,'source=dhcp')
+            Clear-ManualIPv4 $Index
+            Invoke-NetshStep 'IPv4 地址和网关自动获取' @('ipv4','set','address',$name,'source=dhcp') $Card
         } else {
             $gw = if ($Request.Gateway) { $Request.Gateway } else { 'none' }
             Invoke-NetshStep "IPv4 $($Request.Cidr)，网关 $gw" @('ipv4','set','address',$name,'source=static',"address=$($Request.Cidr)","gateway=$gw")
@@ -217,8 +337,8 @@ function Set-AdapterConfig($Request, [int]$Index) {
             } else { Write-Output 'IPv6 无手动默认网关' }
         }
     }
-    if ($Request.Auto) {
-        Invoke-NetshStep 'DNS 自动获取' @($family,'set','dnsservers',$name,'source=dhcp')
+    if ($Request.AutoDns) {
+        Invoke-NetshStep 'DNS 自动获取' @($family,'set','dnsservers',$name,'source=dhcp') $Card
     } else {
         $first = if ($Request.Dns.Count) { $Request.Dns[0] } else { 'none' }
         $label = if ($Request.Dns.Count) { "首选 DNS $first" } else { '清空 DNS' }
@@ -256,9 +376,38 @@ function Invoke-ElevatedSetIp([guid]$Guid, [string[]]$Words) {
 }
 
 
-function Get-IpSnapshot($Card,$Family) {
+function Get-IpSnapshot($Card,$Family,[switch]$VerifyDhcp,[switch]$VerifyStatic) {
     $idx=$Card.ifIndex
     $v4=$Family -eq 'ipv4'
+    $saved=Get-SavedIpSettings $Card $Family
+    $staticDns=if ($null -ne $saved) { [string]$saved.NameServer } else { $null }
+    $offlineStatic=$VerifyStatic -and $v4 -and $Card.Status -eq 'Disconnected'
+    if (($VerifyDhcp -or $offlineStatic) -and $v4) {
+        $persistent=Get-ManualIPv4 $idx 'PersistentStore'
+        $savedAddresses=@($persistent.Addresses | ForEach-Object { "$($_.IPAddress)/$($_.PrefixLength)" })
+        $savedHops=@($persistent.Routes | ForEach-Object { $_.NextHop })
+    }
+    if (($VerifyDhcp -or $offlineStatic) -and $v4 -and $Card.Status -eq 'Disconnected') {
+        if ($null -eq $saved.EnableDHCP) { throw '未读到此网卡的 IPv4 DHCP 配置，无法确认获取方式。' }
+        $iface=Get-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop
+        $active=Get-ManualIPv4 $idx 'ActiveStore'
+        $activeAddresses=@($active.Addresses | ForEach-Object { "$($_.IPAddress)/$($_.PrefixLength)" })
+        $manual=@(($savedAddresses+$activeAddresses) | Sort-Object -Unique)
+        $known=@($manual | ForEach-Object { $_.Split('/')[0] })
+        foreach ($ip in $saved.IPAddress) {
+            if ($ip -and $ip -ne '0.0.0.0' -and $ip -notin $known) { $manual+=$ip }
+        }
+        $activeHops=@($active.Routes | ForEach-Object { $_.NextHop })
+        $hops=@(($savedHops+$activeHops+@($saved.DefaultGateway)) | Where-Object { $_ -and $_ -ne '0.0.0.0' } | Sort-Object -Unique)
+        return [pscustomobject]@{
+            Family=$Family; Auto=($saved.EnableDHCP -eq 1); SavedOnly=$true
+            ModeMismatch=(($saved.EnableDHCP -eq 1) -ne ([string]$iface.Dhcp -eq 'Enabled'))
+            Manual=$manual; ManualGateway=$hops; StaticDns=$staticDns
+            PendingStatic=($offlineStatic -and ($saved.EnableDHCP -eq 1 -or [string]$iface.Dhcp -eq 'Enabled'))
+            StoredAddresses=$savedAddresses; StoredGateways=$savedHops; Gateways=$hops
+            Dns=@($staticDns -split '[,;\s]+' | Where-Object { $_ } | ForEach-Object { ([ipaddress]$_).ToString() })
+        }
+    }
     $prefix=if ($v4) { '0.0.0.0/0' } else { '::/0' }
     $iface=Get-NetIPInterface -InterfaceIndex $idx -AddressFamily $Family -ErrorAction Stop
     $addresses=@(Get-NetIPAddress -ErrorAction Stop | Where-Object {
@@ -271,9 +420,14 @@ function Get-IpSnapshot($Card,$Family) {
     $mode=if ($v4) { $iface.Dhcp } else { $iface.RouterDiscovery }
     $manual=@($addresses | Where-Object { $_.PrefixOrigin -eq 'Manual' } | ForEach-Object { "$($_.IPAddress)/$($_.PrefixLength)" })
     $manualGw=@($gateways | Where-Object { $_.Protocol -eq 'NetMgmt' } | ForEach-Object { $_.NextHop })
-    $reg=if ($v4) { 'Tcpip' } else { 'Tcpip6' }
-    $key="HKLM:\SYSTEM\CurrentControlSet\Services\$reg\Parameters\Interfaces\$($Card.InterfaceGuid)"
-    $staticDns=if (Test-Path -LiteralPath $key) { [string](Get-ItemProperty -LiteralPath $key).NameServer } else { $null }
+    if ($VerifyDhcp -and $v4) {
+        $manual=@(($manual+$savedAddresses) | Sort-Object -Unique)
+        $manualGw=@(($manualGw+$savedHops) | Sort-Object -Unique)
+    } elseif ($VerifyDhcp) {
+        $v6config=Get-ManualIPv6 $idx
+        $manualGw=@(($manualGw+$v6config.Routes) | Sort-Object -Unique)
+        if ($v6config.Addresses.Count) { $manual=$v6config.Addresses }
+    }
     [pscustomobject]@{
         Family=$Family; Auto=($mode -eq 'Enabled'); Manual=$manual; ManualGateway=$manualGw
         Addresses=@($addresses | ForEach-Object { "$($_.IPAddress)/$($_.PrefixLength)" })
@@ -283,27 +437,49 @@ function Get-IpSnapshot($Card,$Family) {
     }
 }
 
-function Format-IpSnapshot($State) {
-    $mode=if ($State.Auto) { '自动' } else { '手动' }
+function Format-IpSnapshot($State,$Request) {
+    $mode=if ($State.PendingStatic) { '已写入静态配置，活动模式待接线确认' } elseif ($State.Auto -and $State.SavedOnly -and $State.Manual.Count) { 'DHCP 已启用，仍有手动地址' } elseif ($State.Auto) { '自动' } else { '手动' }
     "  $($State.Family.ToUpperInvariant())  $mode"
+    if ($State.SavedOnly) {
+        '  网线未连接，显示已保存的配置。'
+        if ($State.ModeMismatch) { '  活动接口与保存的 DHCP 模式不一致' }
+        if ($State.Manual.Count) { "  手动地址    $($State.Manual -join '，')" }
+        elseif ($State.Auto) { '  地址    等待网络连接后获取租约' }
+        if ($State.ManualGateway.Count) { "  手动网关    $($State.ManualGateway -join '，')" }
+        if ($State.StaticDns) { "  DNS     $($State.StaticDns)" }
+        elseif ($Request -and !$Request.AutoDns) { '  DNS     手动 DNS 已清空' }
+        else { '  DNS     自动获取' }
+        return
+    }
     foreach ($pair in @(@('地址','Addresses'),@('网关','Gateways'),@('DNS ','Dns'))) {
         $value=$State.($pair[1]) -join '，'
         if (!$value) { $value='—' }
         "  $($pair[0])    $value"
     }
+    if ($Request -and !$Request.AutoDns -and !$Request.Dns.Count -and $State.Dns.Count -and !$State.StaticDns) {
+        '  手动 DNS 已清空，上方列出 Windows 当前使用的 DNS。'
+    }
 }
 
 function Test-IpSnapshot($State,$Request) {
-    if ($State.Auto -ne $Request.Auto) { '获取方式' }
+    if (($State.ModeMismatch -or $State.Auto -ne $Request.Auto) -and !($State.PendingStatic -and !$Request.Auto)) { '获取方式' }
     if ($Request.Auto) {
         if ($State.Manual.Count) { '手动地址仍存在' }
         if ($State.ManualGateway.Count) { '手动路由仍存在' }
-        if ($null -eq $State.StaticDns -or $State.StaticDns) { '自动 DNS' }
     } else {
         if ($State.Manual.Count -ne 1 -or $Request.Cidr -notin $State.Manual) { '地址或前缀' }
         if (($State.Gateways -join ',') -ne $Request.Gateway) { '网关' }
-        if (($State.Dns -join ',') -ne ($Request.Dns -join ',')) { 'DNS' }
+        if ($State.SavedOnly) {
+            if (($State.StoredAddresses -join ',') -ne $Request.Cidr) { '持久地址或前缀' }
+            if (($State.StoredGateways -join ',') -ne $Request.Gateway) { '持久网关' }
+        }
+        if (!$Request.AutoDns) {
+            if ($Request.Dns.Count) {
+                if (($State.Dns -join ',') -ne ($Request.Dns -join ',')) { 'DNS' }
+            } elseif ($null -eq $State.StaticDns -or ([string]$State.StaticDns).Trim()) { 'DNS' }
+        }
     }
+    if ($Request.AutoDns -and ($null -eq $State.StaticDns -or ([string]$State.StaticDns).Trim())) { '自动 DNS' }
 }
 
 function Invoke-Changes([guid]$Guid,$Request) {
@@ -312,18 +488,26 @@ function Invoke-Changes([guid]$Guid,$Request) {
     $card=$current[0]
     $timer=[Diagnostics.Stopwatch]::StartNew()
     try {
-        Set-AdapterConfig $Request $card.ifIndex | ForEach-Object { "  [完成] $_" }
+        Set-AdapterConfig $Request $card.ifIndex $card | ForEach-Object { "  [完成] $_" }
+        $iface=Get-NetIPInterface -InterfaceIndex $card.ifIndex -AddressFamily $Request.Family -PolicyStore ActiveStore -ErrorAction Stop
+        $targetMode=if ($Request.Auto) { 'Enabled' } else { 'Disabled' }
+        if ($Request.Family -eq 'ipv4' -and [string]$iface.Dhcp -ne $targetMode) {
+            Set-NetIPInterface -InterfaceIndex $card.ifIndex -AddressFamily IPv4 -PolicyStore ActiveStore -Dhcp $targetMode -ErrorAction Stop
+        } elseif ($Request.Family -eq 'ipv6' -and [string]$iface.RouterDiscovery -ne $targetMode) {
+            Invoke-NetshStep '同步活动 IPv6 路由器发现' @('ipv6','set','interface',"interface=$($card.ifIndex)","routerdiscovery=$targetMode",'store=active')
+        }
         for ($i=0;$i -lt 3;$i++) {
             if ($i) { Start-Sleep -Milliseconds 500 }
-            $state=Get-IpSnapshot $card $Request.Family
+            $state=Get-IpSnapshot $card $Request.Family -VerifyDhcp:$Request.Auto -VerifyStatic:(!$Request.Auto)
             $diff=@(Test-IpSnapshot $state $Request)
             if (!$diff.Count) { break }
         }
         '──────── 修改结果 ────────'
         "  网卡    $($card.Name)  #$($card.ifIndex)  $($card.Status)"
-        Format-IpSnapshot $state
+        Format-IpSnapshot $state $Request
         if ($diff.Count) { throw "命令已执行，回读未确认：$($diff -join '、')。请运行 setip status 复查。" }
-        '  结果    回读一致'
+        if ($state.PendingStatic) { '  结果    持久配置回读一致；接线后运行 setip status 确认活动模式' }
+        else { '  结果    回读一致' }
     } finally { '  耗时    {0:N2} 秒' -f $timer.Elapsed.TotalSeconds }
 }
 
@@ -901,6 +1085,12 @@ function Start-DhcpServer([string[]]$Words) {
         $buffer=[byte[]]::new(4096)
         $line=''
         $interactive=![Console]::IsInputRedirected
+        $inputReader=$null
+        $pendingLine=$null
+        if (!$interactive) {
+            $inputReader=[IO.StreamReader]::new([Console]::OpenStandardInput(),[Console]::InputEncoding)
+            $pendingLine=$inputReader.ReadLineAsync()
+        }
         while ($true) {
             if ($interactive) {
                 while ([Console]::KeyAvailable) {
@@ -915,6 +1105,13 @@ function Start-DhcpServer([string[]]$Words) {
                     } elseif (![char]::IsControl($key.KeyChar) -and $line.Length -lt 256) {
                         $line+=$key.KeyChar; [Console]::Write($key.KeyChar)
                     }
+                }
+            } elseif ($pendingLine -and $pendingLine.IsCompleted) {
+                $command=$pendingLine.GetAwaiter().GetResult()
+                if ($null -eq $command) { $pendingLine=$null }
+                else {
+                    if (Invoke-ConsoleCommand $book $command ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())) { return }
+                    $pendingLine=$inputReader.ReadLineAsync()
                 }
             }
             if ($timer.ElapsedMilliseconds -gt 2000) {
@@ -939,6 +1136,7 @@ function Start-DhcpServer([string[]]$Words) {
         }
     } finally {
         if ($socket) { $socket.Dispose() }
+        if ($inputReader) { $inputReader.Dispose() }
         if ($created.Count) { Remove-SessionRules $created; Write-Host '已停止服务，临时规则已删除。' }
     }
 }
@@ -952,8 +1150,9 @@ setip dhcpv6 / 自动6     IPv6 自动配置
 setip status / 状态      查看当前配置，可加 -i 网卡
 setip select / 网卡      选择默认网卡，可直接跟 ifIndex、名称或唯一片段
 setip help / 帮助        查看帮助
--i 或 -Interface 仅临时指定网卡；-n 或 --dry-run 预览 netsh，不修改配置。
+-i 或 -Interface 仅临时指定网卡；-n 或 --dry-run 可预览配置命令及将清理的地址。
 省略前缀时使用 /24 或 /64。省略网关、DNS 会清空。IPv6 操作清理手动地址和默认路由。
+DNS 位置填 dhcp 可自动获取 DNS，例如 setip 192.168.10.2 none dhcp。两种协议均支持。
 示例  setip 192.168.10.2 none 192.168.10.1 -i 7 -n
 临时 DHCPv4 服务请运行 dhcpsrv help。
 "@
@@ -1021,7 +1220,7 @@ try {
         Write-Host "目标网卡：$($card.Name) (#$($card.ifIndex))  $($card.Status)  $($card.InterfaceDescription)"
         if ($opt.Command -eq 'status') {
             foreach ($family in 'ipv4','ipv6') {
-                try { Format-IpSnapshot (Get-IpSnapshot $card $family) | ForEach-Object { Write-Host $_ } }
+                try { Format-IpSnapshot (Get-IpSnapshot $card $family -VerifyDhcp:($family -eq 'ipv4' -and $card.Status -eq 'Disconnected')) | ForEach-Object { Write-Host $_ } }
                 catch { Write-Host "$family 不可用：$($_.Exception.Message)"; $rc=1 }
             }
             exit $rc

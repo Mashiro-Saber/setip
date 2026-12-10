@@ -1,0 +1,9 @@
+* text=auto
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.cs text eol=crlf
+*.txt text eol=crlf
+*.md text eol=lf
+.gitattributes text eol=lf
+.gitignore text eol=lf
+*.zip binary

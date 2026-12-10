@@ -1,0 +1,26 @@
+# Local packages and build output
+/dist/
+/bin/
+/obj/
+*.zip
+*.tmp
+*.log
+
+# Per-machine state
+adapter.txt
+config.json
+leases-*.txt
+
+# Editors and OS metadata
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+/dsh_setip/
+.setip-install.json
+*.tmp.bak

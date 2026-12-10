@@ -11,6 +11,111 @@ foreach ($file in Get-ChildItem -LiteralPath "$PSScriptRoot\..",$PSScriptRoot,"$
     Assert-True (!$errors) "$file $errors"
 }
 # 所有写操作均由此替身记录，不启动 netsh。
+function Invoke-NetshProcess($Tokens) {
+    $script:stepCalls+=($Tokens -join ' ')
+    return $script:netshResult
+}
+function Get-SavedIpSettings($Card,$Family) { $script:stored }
+function Get-NetIPInterface($InterfaceIndex,$AddressFamily,$PolicyStore) {
+    @{Dhcp=if ($script:stored.EnableDHCP -and !$script:mismatch) { 'Enabled' } else { 'Disabled' }}
+}
+function Get-DnsClientServerAddress($InterfaceIndex,$AddressFamily) {
+    if ($InterfaceIndex -ne 7 -or $AddressFamily -ne 'ipv4') { throw '错误的 DNS 配置目标' }
+    [pscustomobject]@{InterfaceIndex=$InterfaceIndex; AddressFamily=$AddressFamily}
+}
+function Set-DnsClientServerAddress($InputObject,[switch]$ResetServerAddresses) {
+    if (!$ResetServerAddresses -or $InputObject.InterfaceIndex -ne 7 -or $InputObject.AddressFamily -ne 'ipv4') { throw '错误的 DNS 重置目标' }
+    if (!$script:simulateFailure) { $script:stored.NameServer='' }
+}
+function Set-NetIPInterface($InterfaceIndex,$AddressFamily,$PolicyStore,$Dhcp) {
+    if ($InterfaceIndex -ne 7 -or $AddressFamily -ne 'IPv4' -or $PolicyStore -ne 'ActiveStore' -or $Dhcp -ne 'Enabled') { throw '错误的断线配置目标' }
+    $script:fallbacks++
+    if (!$script:simulateFailure) { $script:stored.EnableDHCP=1 }
+}
+$card=[pscustomobject]@{ifIndex=7;Status='Disconnected';InterfaceGuid='{00000000-0000-0000-0000-000000000007}'}
+$text='已在此接口上启用 DHCP。'
+$utf8=[Text.Encoding]::UTF8.GetBytes($text)
+Assert-True ((ConvertFrom-NetshBytes $utf8) -eq $text) '按原始字节解码 netsh UTF-8 中文'
+$oldEncoding=[Console]::OutputEncoding
+try {
+    [Console]::OutputEncoding=[Text.Encoding]::GetEncoding(936)
+    Assert-True ((ConvertFrom-NetshBytes ([Console]::OutputEncoding.GetBytes($text))) -eq $text) '中文传统代码页'
+    Assert-True ((ConvertFrom-NetshBytes $utf8) -eq $text) 'GBK 终端下的 UTF-8 消息'
+} finally { [Console]::OutputEncoding=$oldEncoding }
+$script:netshResult=@{Code=1;Message=$text}
+$script:stored=@{EnableDHCP=1;NameServer=''}
+$v4addresses=@{ActiveStore=@();PersistentStore=@()}
+$v4routes=@{ActiveStore=@();PersistentStore=@()}
+function Get-NetIPAddress($PolicyStore) { $v4addresses[$PolicyStore] }
+function Get-NetRoute($PolicyStore) { $v4routes[$PolicyStore] }
+function Remove-NetIPAddress($InterfaceIndex,$IPAddress,$PrefixOrigin,$PolicyStore,$Confirm) {
+    if ($InterfaceIndex -ne 7 -or $PrefixOrigin -ne 'Manual') { throw 'IPv4 地址清理范围错误' }
+    $v4addresses[$PolicyStore]=@($v4addresses[$PolicyStore] | Where-Object { $_.InterfaceIndex -ne 7 -or $_.IPAddress -ne $IPAddress })
+}
+function Remove-NetRoute($InterfaceIndex,$DestinationPrefix,$NextHop,$Protocol,$PolicyStore,$Confirm) {
+    if ($InterfaceIndex -ne 7 -or $DestinationPrefix -ne '0.0.0.0/0' -or ($PolicyStore -ne 'PersistentStore' -and $Protocol -ne 'NetMgmt')) { throw 'IPv4 网关清理范围错误' }
+    if ($PolicyStore -eq 'PersistentStore' -and $Protocol) { throw '持久路由无 Protocol，不应按协议过滤' }
+    $v4routes[$PolicyStore]=@($v4routes[$PolicyStore] | Where-Object { $_.NextHop -ne $NextHop })
+}
+$script:stepCalls=@(); $script:fallbacks=0
+$req=Read-SetIpRequest @('dhcp')
+$messages=@(Set-AdapterConfig $req 7 $card)
+Assert-True ($stepCalls.Count -eq 2 -and $stepCalls[-1] -like '*set dnsservers*' -and !$fallbacks) '断线且 DHCP 已启用仍继续处理 DNS'
+$offline=Get-IpSnapshot $card ipv4 -VerifyDhcp
+Assert-True ($offline.SavedOnly -and $offline.Auto -and !(Test-IpSnapshot $offline $req)) '无在线租约也能验证保存状态'
+$script:mismatch=$true
+Assert-True ('获取方式' -in @(Test-IpSnapshot (Get-IpSnapshot $card ipv4 -VerifyDhcp) $req)) '断线时识别活动与保存的 DHCP 模式不一致'
+$script:mismatch=$false
+foreach ($store in 'PersistentStore','ActiveStore') {
+    $v4addresses[$store]=@(
+        @{InterfaceIndex=7;AddressFamily='IPv4';IPAddress='192.168.100.100';PrefixLength=24;PrefixOrigin='Manual';AddressState='Invalid'}
+        @{InterfaceIndex=7;AddressFamily='IPv4';IPAddress='169.254.1.1';PrefixOrigin='WellKnown'}
+        @{InterfaceIndex=8;AddressFamily='IPv4';IPAddress='10.0.0.2';PrefixOrigin='Manual'}
+        @{InterfaceIndex=7;AddressFamily='IPv6';IPAddress='2001:db8::1';PrefixOrigin='Manual'}
+    )
+    $v4routes[$store]=@(
+        @{InterfaceIndex=7;DestinationPrefix='0.0.0.0/0';Protocol='NetMgmt';NextHop='192.168.100.1'}
+        @{InterfaceIndex=7;DestinationPrefix='0.0.0.0/0';Protocol='Dhcp';NextHop='10.0.0.1'}
+    )
+}
+$v4routes.PersistentStore[0].Protocol=$null
+Assert-True ((Get-ManualIPv4 7 PersistentStore).Routes.Count -eq 1) '读取 Windows 未提供 Protocol 的持久默认路由'
+$mixed=Get-IpSnapshot $card ipv4 -VerifyDhcp
+Assert-True ($mixed.Manual.Count -eq 1 -and $mixed.Manual[0] -eq '192.168.100.100/24' -and '手动地址仍存在' -in @(Test-IpSnapshot $mixed $req)) 'DHCP 标志开启但残留手动地址时不报成功'
+Assert-True ((Format-IpSnapshot $mixed) -match '192.168.100.100/24') '断线状态显示保存的手动地址'
+$requestStatic=Read-SetIpRequest @('192.168.100.100/24','192.168.100.1')
+$pending=Get-IpSnapshot $card ipv4 -VerifyStatic
+Assert-True ($pending.PendingStatic -and !(Test-IpSnapshot $pending $requestStatic)) '断线静态设置确认持久地址和网关，活动模式待接线验证'
+$pending.StoredAddresses=@()
+Assert-True ('持久地址或前缀' -in @(Test-IpSnapshot $pending $requestStatic)) '只在活动存储中有静态地址时不能确认持久写入'
+$script:preview=$true
+try { $plan=@(Clear-ManualIPv4 7) } finally { $script:preview=$false }
+Assert-True ($plan.Count -eq 4 -and $v4addresses.PersistentStore.Count -eq 4) '预览列出清理操作且不写入'
+$null=Set-AdapterConfig $req 7 $card
+foreach ($store in 'PersistentStore','ActiveStore') {
+    Assert-True ($v4addresses[$store].Count -eq 3 -and $v4routes[$store].Count -eq 1) "只清理目标网卡的手动 IPv4 地址和默认网关 $store"
+}
+Assert-True (!(Test-IpSnapshot (Get-IpSnapshot $card ipv4 -VerifyDhcp) $req)) '两个存储清理后通过回读'
+$script:stored.IPAddress=@('192.168.100.100')
+Assert-True ('手动地址仍存在' -in @(Test-IpSnapshot (Get-IpSnapshot $card ipv4 -VerifyDhcp) $req)) '注册表仍有静态 IPv4 时拦截'
+$script:stored.IPAddress=@('0.0.0.0')
+$script:stored.DefaultGateway=@('10.0.0.1')
+Assert-True ('手动路由仍存在' -in @(Test-IpSnapshot (Get-IpSnapshot $card ipv4 -VerifyDhcp) $req)) '断线也检查残留静态网关'
+$script:stored.DefaultGateway=@()
+$script:stored.EnableDHCP=0
+$null=Set-AdapterConfig $req 7 $card
+Assert-True ($fallbacks -eq 1 -and $stored.EnableDHCP -eq 1) '断线切换由静态到持久 DHCP'
+$script:stored.EnableDHCP=0; $script:simulateFailure=$true
+$err=''
+try { $null=Set-AdapterConfig $req 7 $card } catch { $err=$_.Exception.Message }
+Assert-True ($err.Contains($text) -and $err.Contains('未读到')) '未写入时保留真实错误'
+$script:stored=@{EnableDHCP=1;NameServer='1.1.1.1'}
+$err=''
+try { $null=Set-AdapterConfig $req 7 $card } catch { $err=$_.Exception.Message }
+Assert-True ($err -match 'DNS 自动获取 失败') 'DNS 仍为手动时不吞错误'
+$script:simulateFailure=$false
+$null=Set-AdapterConfig $req 7 $card
+Assert-True ($stored.NameServer -eq '') '断线时按网卡和协议清除静态 DNS'
 function Invoke-NetshStep($Label, $Tokens) {
     $script:log += ($Tokens -join ' ')
     if ($script:failAt -eq $script:log.Count) { throw '模拟失败' }
@@ -41,6 +146,24 @@ Test-Plan '10.0.0.5/32'
 Assert-True ($log[0] -like '*gateway=none' -and $log[1] -like '*address=none*') '清空网关与 DNS'
 Test-Plan '10.0.0.5/24 none 127.0.0.1'
 Assert-True ($log[0] -like '*gateway=none' -and $log[1] -like '*address=127.0.0.1*') '跳过网关'
+Test-Plan '10.0.0.5/24 none dhcp'
+Assert-True ($log[0] -like '*source=static*' -and $log[1] -eq 'ipv4 set dnsservers name=7 source=dhcp') '静态 IPv4 与自动 DNS'
+Test-Plan '2001:db8::5/64 fe80::1 none DHCP'
+Assert-True ($log[-1] -eq 'ipv6 set dnsservers name=7 source=dhcp') 'IPv6 DNS 自动并支持备选位置'
+foreach ($badDns in 'dhcp 1.1.1.1','1.1.1.1 dhcp') {
+    $caught=$false
+    try { Test-Plan "10.0.0.5 none $badDns" } catch { $caught=$true }
+    Assert-True ($caught -and !$log.Count) '拒绝将自动和手动 DNS 混用'
+}
+$req=Read-SetIpRequest @('10.0.0.5','none','dhcp')
+$snapshot=@{Manual=@('10.0.0.5/24');Auto=$false;Gateways=@();Dns=@('1.1.1.1');StaticDns=''}
+Assert-True (!(Test-IpSnapshot $snapshot $req)) '自动 DNS 允许已分配的服务器'
+$snapshot.StaticDns='1.1.1.1'
+Assert-True ('自动 DNS' -in @(Test-IpSnapshot $snapshot $req)) '自动 DNS 回读检查来源'
+$clearDns=Read-SetIpRequest @('10.0.0.5')
+Assert-True ('DNS' -in @(Test-IpSnapshot $snapshot $clearDns)) '清空 DNS 时拒绝残留的手动地址'
+$snapshot.StaticDns=''
+Assert-True (!(Test-IpSnapshot $snapshot $clearDns)) '清空手动 DNS 后允许 Windows 显示获取的 DNS'
 Test-Plan 'DHCP'
 Assert-True (($log -join '|') -eq 'ipv4 set address name=7 source=dhcp|ipv4 set dnsservers name=7 source=dhcp') 'DHCP'
 Test-Plan '2001:db8::9/64 fe80::5 2606:4700:4700::1111 2001:4860:4860::8888'

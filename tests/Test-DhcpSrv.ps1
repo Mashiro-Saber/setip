@@ -46,6 +46,15 @@ try {
     Assert-Dhcp $noConfig '首次运行需要网卡'
     $x=Get-DhcpSettings @('USB LAN') $cfg
     Assert-Dhcp ($x.Config.First -eq '192.168.10.100' -and $x.Config.Last -eq '192.168.10.200' -and !$x.Scope.Gateway -and $x.Scope.Seconds -eq 3600) '默认参数'
+    $options=@('hostname=bench','ntp=192.0.2.1','wins=192.0.2.2','tftp=boot.test','bootfile=boot.img','wpad=http://lab.test/pac','broadcast=192.168.10.255','224=hex:01-02','225=u16:1500','226=u8:255','227=u32:65536','228=ip:192.0.2.2','229=str:OK')
+    $optConfig=Get-DhcpSettings (@('7')+$options) $cfg
+    $answer=Invoke-DhcpPacket (New-LeaseBook $optConfig.Scope '' 100) (New-Packet 1 1) 100
+    foreach ($pair in @(@(12,'bench'),@(66,'boot.test'),@(67,'boot.img'),@(252,'http://lab.test/pac'),@(229,'OK'))) {
+        Assert-Dhcp ([Text.Encoding]::ASCII.GetString((Read-Option $answer.Packet $pair[0])) -ceq $pair[1]) "文本选项 $($pair[0])"
+    }
+    foreach ($pair in @(@(42,'192.0.2.1'),@(44,'192.0.2.2'),@(28,'192.168.10.255'),@(224,'1.2'),@(225,'5.220'),@(226,'255'),@(227,'0.1.0.0'),@(228,'192.0.2.2'))) {
+        Assert-Dhcp (((Read-Option $answer.Packet $pair[0]) -join '.') -eq $pair[1]) "选项字节 $($pair[0])"
+    }
     Save-DhcpSettings $x.Config $cfg
     $aliasName='renamed'
     $x=Get-DhcpSettings @() $cfg

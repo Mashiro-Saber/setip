@@ -29,6 +29,25 @@ function Update-UserPath([string]$Dir,[switch]$Remove) {
     } finally { $key.Dispose() }
 }
 
+function Get-SavedConfigFiles([string]$DataDir) {
+    # 自定义数据目录可以与其他程序共用。只枚举本工具的文件，不递归，不跟随链接。
+    if (!(Test-Path -LiteralPath $DataDir -PathType Container)) { return }
+    $base=Get-Item -LiteralPath $DataDir -Force
+    if ($base.Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+    $adapter=Join-Path $base.FullName 'adapter.txt'
+    if (Test-Path -LiteralPath $adapter -PathType Leaf) {
+        $item=Get-Item -LiteralPath $adapter -Force
+        if (!($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $item }
+    }
+    $service=Join-Path $base.FullName 'dhcpsrv'
+    if (!(Test-Path -LiteralPath $service -PathType Container)) { return }
+    if ((Get-Item -LiteralPath $service -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+    Get-ChildItem -LiteralPath $service -File -Force | Where-Object {
+        !($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+        ($_.Name -eq 'config.json' -or $_.Name -match '^leases-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.txt$')
+    }
+}
+
 try {
     if (!$TargetDir) {
         $TargetDir=if (Test-Path -LiteralPath (Join-Path $PSScriptRoot $marker)) { $PSScriptRoot }
@@ -45,6 +64,20 @@ try {
     if ($Uninstall) {
         if (!$old) { throw '未找到安装清单，未删除任何文件。请指定安装时的目录。' }
         if ($CheckOnly) { Write-Host "可卸载：$dir"; exit 0 }
+        $dataDir=if ([string]::IsNullOrWhiteSpace($env:SETIP_CONFIG_DIR)) { Join-Path $env:LOCALAPPDATA 'setip' }
+                 else { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:SETIP_CONFIG_DIR) }
+        $savedFiles=@(Get-SavedConfigFiles $dataDir)
+        $deleteSaved=$false
+        if ($savedFiles.Count) {
+            Write-Host "配置目录 $dataDir 中有 $($savedFiles.Count) 个默认网卡、DHCP 服务配置或租约文件。"
+            Write-Host '删除租约后，仍在使用地址的客户端可能发生地址冲突。请先停止 DHCP 服务。'
+            Write-Host -NoNewline '卸载时同时删除上述文件吗？[y/N] '
+            $answer=[Console]::ReadLine()
+            $deleteSaved=$null -ne $answer -and $answer.Trim() -in 'y','yes','是'
+        }
+        if ($deleteSaved) {
+            foreach ($saved in $savedFiles) { Remove-Item -LiteralPath $saved.FullName -Force -ErrorAction Stop }
+        }
         if (!$NoPath -and $old.AddedPath) { $null=Update-UserPath $dir -Remove }
         foreach ($file in $files) {
             $dest=Join-Path $dir $file
@@ -57,7 +90,9 @@ try {
         if (!(Get-ChildItem -LiteralPath $dir -Force) -and $dir -ne (Get-Location).Path) {
             [IO.Directory]::Delete($dir)
         }
-        Write-Host '卸载完成，用户配置和租约已保留。请重新打开终端。'
+        if ($deleteSaved) { Write-Host '卸载完成，已删除所列配置和租约。' }
+        elseif ($savedFiles.Count) { Write-Host '卸载完成，配置和租约已保留。' }
+        else { Write-Host '卸载完成，当前配置目录中没有可清理的文件。' }
         exit 0
     }
     foreach ($file in $files) {
