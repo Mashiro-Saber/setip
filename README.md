@@ -1,6 +1,8 @@
 # setip — Windows 网卡配置与临时 DHCP 服务
 
 在 CMD 或 PowerShell 中，一条命令设置 IPv4、IPv6、网关和 DNS。调试直连设备时，可以用 `dhcpsrv` 在选定的网卡上临时分配 IPv4 地址。
+## 注：在编写中使用了 dsh & codex 
+
 
 ```cmd
 setip 192.168.10.2 192.168.10.1 192.168.10.1 -n
@@ -228,6 +230,4 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\New-Packages.p
 
 `dist/` 中的 `setip-release.zip` 用于直接分发，`setip-github.zip` 包含完整源码和测试，`SHA256SUMS.txt` 提供两个文件的校验值。
 
-## 版权
 
-保留所有权利。本项目暂未授予开源许可证。
