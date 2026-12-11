@@ -7,10 +7,10 @@ $outDir = Join-Path $root 'dist'
 [void][IO.Directory]::CreateDirectory($outDir)
 
 $runtime = @(
-    'README.md','LICENSE','install.cmd','uninstall.cmd','install.ps1','setip.cmd','dhcpsrv.cmd','setip.ps1'
+    'README.md','LICENSE','install.cmd','uninstall.cmd','install.ps1','setip.cmd','dhcpsrv.cmd','setip-core.ps1'
 )
 $source = $runtime + @(
-    '.gitignore','.gitattributes','TEST-REPORT.md','scripts/New-Packages.ps1',
+    '.gitignore','.gitattributes','scripts/New-Packages.ps1',
     'tests/Test-SetIp.ps1','tests/Test-DhcpSrv.ps1','tests/Test-Firewall.ps1','tests/Test-Install.ps1'
 )
 foreach ($file in $source) {

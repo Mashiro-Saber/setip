@@ -1,5 +1,5 @@
 ﻿$ErrorActionPreference = 'Stop'
-. "$PSScriptRoot\..\setip.ps1"
+. "$PSScriptRoot\..\setip-core.ps1"
 $count = 0
 function Assert-True($Condition, $Message) {
     if (!$Condition) { throw "未通过：$Message" }

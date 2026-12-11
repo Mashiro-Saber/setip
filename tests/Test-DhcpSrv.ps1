@@ -1,6 +1,6 @@
 ﻿param([switch]$Loopback)
 $ErrorActionPreference='Stop'
-. "$PSScriptRoot\..\setip.ps1"
+. "$PSScriptRoot\..\setip-core.ps1"
 $count=0
 function Assert-Dhcp($condition,$message) {
     if (!$condition) { throw "未通过：$message" }

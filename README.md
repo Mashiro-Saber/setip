@@ -16,7 +16,7 @@ setip 192.168.10.2 192.168.10.1 192.168.10.1 -n
 | --- | --- |
 | `setip.cmd` | 修改或查询本机网络配置 |
 | `dhcpsrv.cmd` | 启动临时 DHCPv4 服务或清理残留规则 |
-| `setip.ps1` | 两个命令的全部运行逻辑，包括 IP 配置、报文编解码、租约与防火墙管理 |
+| `setip-core.ps1` | 两个命令的全部运行逻辑，包括 IP 配置、报文编解码、租约与防火墙管理 |
 | `install.cmd`、`uninstall.cmd`、`install.ps1` | 当前用户的安装与卸载 |
 
 使用 Windows PowerShell 5.1、.NET Framework、netsh 和 Windows 自带的网络管理模块。无需安装第三方组件，不编译 C#，不注册系统服务，不启动防火墙守护进程。
@@ -32,7 +32,9 @@ setip 192.168.10.2 192.168.10.1 192.168.10.1 -n
 
 安装脚本将目标目录加入当前用户 PATH。完全退出并重新打开终端，输入 `setip help` 和 `dhcpsrv help`。若终端仍使用旧环境，注销再登录。旧版曾将工作目录加入 PATH 的用户，可运行 `where.exe setip` 检查是否有多个入口。
 
-**免安装使用**时保留解压目录，在其中运行 `.\setip.cmd` 和 `.\dhcpsrv.cmd`。仅需在不同机器间复制运行程序时，两个入口与 `setip.ps1` 放在同一目录即可。
+如果安装后原来的 CMD 仍提示找不到命令，可在该窗口执行 `set "PATH=%LOCALAPPDATA%\Programs\setip;%PATH%"` 立即使用。自定义安装时换成实际安装目录。PowerShell 若提示禁止执行旧版 `setip.ps1`，可先用 `setip.cmd help`，再从新版解压目录运行 `.\install.cmd` 升级。新版在两个终端中都通过 `setip.cmd` 启动。
+
+**免安装使用**时保留解压目录，在其中运行 `.\setip.cmd` 和 `.\dhcpsrv.cmd`。仅需在不同机器间复制运行程序时，两个入口与 `setip-core.ps1` 放在同一目录即可。
 
 卸载前先停止 DHCP 服务。可在安装目录运行 `.\uninstall.cmd`，或在解压目录指定目标。
 

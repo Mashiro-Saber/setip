@@ -6,7 +6,7 @@ param(
     [switch]$NoPath
 )
 $ErrorActionPreference='Stop'
-$files=@('setip.cmd','dhcpsrv.cmd','setip.ps1','install.cmd','uninstall.cmd','install.ps1','README.md')
+$files=@('setip.cmd','dhcpsrv.cmd','setip-core.ps1','install.cmd','uninstall.cmd','install.ps1','README.md')
 $marker='.setip-install.json'
 
 function Get-PackageHash([string]$FilePath) {
@@ -61,6 +61,8 @@ try {
         $old=Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($old.Product -ne 'setip-cli' -or $old.Directory -ne $dir) { throw '安装清单与目标目录不符。' }
     }
+    $legacyName='setip.ps1'
+    $legacyPath=Join-Path $dir $legacyName
     if ($Uninstall) {
         if (!$old) { throw '未找到安装清单，未删除任何文件。请指定安装时的目录。' }
         if ($CheckOnly) { Write-Host "可卸载：$dir"; exit 0 }
@@ -79,7 +81,9 @@ try {
             foreach ($saved in $savedFiles) { Remove-Item -LiteralPath $saved.FullName -Force -ErrorAction Stop }
         }
         if (!$NoPath -and $old.AddedPath) { $null=Update-UserPath $dir -Remove }
-        foreach ($file in $files) {
+        $installedFiles=$files
+        if ($old.Hashes.$legacyName) { $installedFiles+=@($legacyName) }
+        foreach ($file in $installedFiles) {
             $dest=Join-Path $dir $file
             if (!(Test-Path -LiteralPath $dest -PathType Leaf)) { continue }
             if ((Get-PackageHash $dest) -eq $old.Hashes.$file) {
@@ -100,6 +104,10 @@ try {
     }
     if ($CheckOnly) { Write-Host '安装文件检查通过。'; exit 0 }
     if ($dir -eq $PSScriptRoot) { throw '请从独立的解压目录运行安装脚本，或直接使用当前目录中的命令。' }
+    $removeLegacy=Test-Path -LiteralPath $legacyPath
+    if ($removeLegacy -and (!$old.Hashes.$legacyName -or !(Test-Path -LiteralPath $legacyPath -PathType Leaf) -or (Get-PackageHash $legacyPath) -ne $old.Hashes.$legacyName)) {
+        throw "目标中的 $legacyPath 与命令同名。请先将它备份到安装目录外，再重新安装。"
+    }
     $hashes=[ordered]@{}
     foreach ($file in $files) {
         $dest=Join-Path $dir $file
@@ -110,6 +118,7 @@ try {
     }
     [void][IO.Directory]::CreateDirectory($dir)
     foreach ($file in $files) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $dir -Force }
+    if ($removeLegacy) { Remove-Item -LiteralPath $legacyPath -Force }
     $record=[ordered]@{Product='setip-cli';Directory=$dir;AddedPath=[bool]$old.AddedPath;Hashes=$hashes}
     $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $manifest -Encoding UTF8
     if (!$NoPath -and (Update-UserPath $dir)) {

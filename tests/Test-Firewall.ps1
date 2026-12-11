@@ -1,5 +1,5 @@
 ﻿$ErrorActionPreference='Stop'
-. "$PSScriptRoot\..\setip.ps1"
+. "$PSScriptRoot\..\setip-core.ps1"
 $rules=@{}
 $failure=$false
 function Get-NetFirewallRule { $rules.Values }
